@@ -1,0 +1,45 @@
+# Dependencies
+node_modules/
+
+# Build
+dist/
+*.tsbuildinfo
+
+# Environment & secrets（保留 .env.example）
+.env
+.env.local
+.env.*.local
+
+# Logs & debug
+logs/
+*.log
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Test / coverage
+coverage/
+.nyc_output/
+
+# Python（脚本用虚拟环境）
+scripts/.venv/
+
+# Optional caches
+.cache/
+*.pid
+*.seed
+
+# 本地参考源码（体积大，不纳入版本库）
+reference/
+# 本地 worktree / 实验目录
+.worktree/
+# 项目记忆（本地/个人上下文，不纳入版本库）
+memory/

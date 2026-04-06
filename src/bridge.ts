@@ -1,0 +1,1031 @@
+import type { Config } from "./config.js";
+import { createAcpRuntime, formatAcpBackendLabel } from "./acp/runtime.js";
+import type { BridgeAcpRuntime } from "./acp/runtime-contract.js";
+import { FeishuBridgeClient } from "./acp/feishu-bridge-client.js";
+import { formatJsonRpcLikeError } from "./format-json-rpc-error.js";
+import { FeishuBot, type FeishuMessage } from "./feishu-bot.js";
+import { parseNewConversationCommand } from "./parse-new-conversation.js";
+import { SessionManager, type SessionSlot } from "./session-manager.js";
+import { SessionStore } from "./session-store.js";
+import { ConversationService } from "./conversation-service.js";
+import { resolveAllowedWorkspaceDir } from "./workspace-policy.js";
+import { WorkspacePresetsStore } from "./workspace-presets-store.js";
+import { captureAcpReplayDuring } from "./acp/replay-capture.js";
+import {
+  formatModelSwitchFailure,
+  formatModelUsage,
+  resolveOfficialModelSelectorInput,
+} from "./model-switch.js";
+import {
+  formatModeSwitchFailure,
+  formatModeUsage,
+  resolveSessionModeInput,
+} from "./mode-switch.js";
+
+/** 无活跃 session 时，普通对话与部分命令的统一提示 */
+const NO_SESSION_HINT =
+  "当前没有可用的 session。请先发送 `/new list` 查看工作区列表，再用 `/new <序号>` 或 `/new <目录绝对路径>` 创建 session。";
+
+function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms)) {
+    return "永不过期";
+  }
+  if (ms % (24 * 60 * 60_000) === 0) {
+    return `${ms / (24 * 60 * 60_000)} 天`;
+  }
+  if (ms % (60 * 60_000) === 0) {
+    return `${ms / (60 * 60_000)} 小时`;
+  }
+  return `${Math.round(ms / 60_000)} 分钟`;
+}
+
+export class Bridge {
+  private config: Config;
+  private bridgeClient: FeishuBridgeClient;
+  private acpRuntime: BridgeAcpRuntime;
+  private feishuBot: FeishuBot;
+  private sessionStore: SessionStore;
+  private sessionManager: SessionManager;
+  private presetsStore: WorkspacePresetsStore;
+  private conversation: ConversationService;
+  /** key: `<sessionKey>:<slotIndex>` — 同一 slot 同一时刻只能有一个 prompt 在跑 */
+  private activePrompts = new Set<string>();
+  private cleanupInterval: ReturnType<typeof setInterval> | null = null;
+
+  constructor(config: Config) {
+    this.config = config;
+    this.bridgeClient = new FeishuBridgeClient(config);
+    this.acpRuntime = createAcpRuntime(config, this.bridgeClient);
+    this.sessionStore = new SessionStore(config.bridge.sessionStorePath);
+    this.presetsStore = new WorkspacePresetsStore(
+      config.bridge.workspacePresetsPath,
+    );
+    this.sessionManager = new SessionManager(
+      this.acpRuntime,
+      this.sessionStore,
+      config.bridge.sessionIdleTimeoutMs,
+      {
+        debug: config.bridgeDebug,
+        defaultWorkspaceRoot: config.acp.workspaceRoot,
+        maxSessionsPerUser: config.bridge.maxSessionsPerUser,
+        onSessionWorkspace: (sessionId, root) => {
+          this.bridgeClient.setSessionWorkspace(sessionId, root);
+        },
+        onSessionWorkspaceRemove: (sessionId) => {
+          this.bridgeClient.removeSessionWorkspace(sessionId);
+        },
+      },
+    );
+    this.feishuBot = new FeishuBot({
+      appId: config.feishu.appId,
+      appSecret: config.feishu.appSecret,
+      domain: config.feishu.domain,
+      bridgeDebug: config.bridgeDebug,
+    });
+    this.conversation = new ConversationService(
+      config,
+      this.acpRuntime,
+      this.feishuBot,
+    );
+  }
+
+  async start(): Promise<void> {
+    if (this.config.bridgeDebug) {
+      console.log(
+        "[bridge] BRIDGE_DEBUG=true — 控制台输出 ACP/会话信息；/status 含 session 与路径",
+      );
+    }
+
+    await this.sessionManager.init();
+    await this.presetsStore.load(this.config.bridge.workspacePresetsSeed);
+
+    await this.acpRuntime.start();
+    await this.acpRuntime.initializeAndAuth();
+    console.log(
+      `[bridge] ${formatAcpBackendLabel(this.acpRuntime.backend)} 已连接 protocolVersion=${this.acpRuntime.initializeResult?.protocolVersion} loadSession=${this.acpRuntime.supportsLoadSession}`,
+    );
+
+    if (this.config.bridgeDebug) {
+      this.bridgeClient.on("acp", (ev) => {
+        console.log(`[bridge:debug] acp ${ev.type}`, ev);
+      });
+    }
+
+    this.feishuBot.on("ready", () => {
+      console.log("[bridge] Feishu bot connected and ready");
+    });
+
+    this.feishuBot.on("message", (msg: FeishuMessage) => {
+      this.handleFeishuMessage(msg).catch((err) => {
+        console.error("[bridge] Error handling message:", err);
+      });
+    });
+
+    await this.feishuBot.start();
+
+    this.cleanupInterval = setInterval(() => {
+      void this.sessionManager
+        .cleanupExpired()
+        .then((cleaned) => {
+          if (cleaned > 0) {
+            console.log(`[bridge] Cleaned up ${cleaned} expired sessions`);
+          }
+        })
+        .catch((err) => {
+          console.error("[bridge] cleanupExpired failed:", err);
+        });
+    }, 5 * 60 * 1000);
+
+    console.log("[bridge] Service started successfully");
+  }
+
+  /** 话题群 / 话题线程内回复需传 `reply_in_thread` */
+  private threadReplyOpts(
+    msg: FeishuMessage,
+  ): { replyInThread: true } | undefined {
+    return msg.replyInThread ? { replyInThread: true } : undefined;
+  }
+
+  /** 与 SessionManager.makeKey 一致：群聊有 threadId 时按话题隔离会话 */
+  private threadScope(msg: FeishuMessage): string | undefined {
+    if (msg.chatType !== "group") return undefined;
+    const t = msg.threadId?.trim();
+    return t || undefined;
+  }
+
+  private async flushPendingSessionNotices(msg: FeishuMessage): Promise<void> {
+    const notices = this.sessionManager.consumePendingNotices(
+      msg.chatId,
+      msg.senderId,
+      msg.chatType,
+      this.threadScope(msg),
+    );
+    for (const notice of notices) {
+      await this.feishuBot.sendText(
+        msg.chatId,
+        notice,
+        msg.messageId,
+        this.threadReplyOpts(msg),
+      );
+    }
+  }
+
+  /** 展示某个 slot 的「上一轮」卡片：提问 + 回复（旧数据可能仅有回复） */
+  private buildSlotLastTurnCardContent(slot: SessionSlot): string | null {
+    const hasPrompt = !!slot.lastPrompt?.trim();
+    const hasReply = !!slot.lastReply?.trim();
+    if (!hasPrompt && !hasReply) return null;
+
+    const nameLabel = slot.name ? ` (${slot.name})` : "";
+    const MAX_CARD_LEN = 28_000;
+    const title = `**↩️ Session #${slot.slotIndex}${nameLabel} 上一轮对话：**\n\n`;
+    const chunks: string[] = [];
+    if (hasPrompt) chunks.push(`**提问：**\n\n${slot.lastPrompt!.trim()}`);
+    if (hasReply) chunks.push(`**回复：**\n\n${slot.lastReply!.trim()}`);
+    let body = title + chunks.join("\n\n");
+    let truncated = false;
+    if (body.length > MAX_CARD_LEN) {
+      body = body.slice(0, MAX_CARD_LEN);
+      truncated = true;
+    }
+    return body + (truncated ? "\n\n_（内容过长，已截断）_" : "");
+  }
+
+  private feishuSessionKey(msg: FeishuMessage): string {
+    if (msg.chatType === "p2p") return `dm:${msg.senderId}`;
+    const t = this.threadScope(msg);
+    if (t) return `${msg.chatId}:t:${t}:${msg.senderId}`;
+    return `${msg.chatId}:${msg.senderId}`;
+  }
+
+  /**
+   * `/topic …` 普通命令：整条消息直接丢弃，不调 SessionManager、不连 ACP、不建 session。
+   * 飞书富文本常把 `/topic` 包在 **、`` ` `` 里，行首不是 `/`，需额外判断。
+   */
+  private shouldIgnoreTopicMessage(msg: FeishuMessage): boolean {
+    const raw = msg.content.replace(/\r\n/g, "\n").trim();
+    const mentions = msg.mentions;
+    for (const lineRaw of raw.split("\n")) {
+      const line = this.feishuBot
+        .stripBotMentionKeepLines(lineRaw.trim(), mentions)
+        .trim();
+      if (!line) continue;
+
+      let head = line
+        .replace(/^[\uFEFF\u200b-\u200d\u3000\s]+/, "")
+        .replace(/^／/, "/")
+        .trimStart();
+      for (let i = 0; i < 24; i++) {
+        const n = head.replace(/^(\*{1,2}|`{1,3}|_{1,2}|~{1,2}|>+|\s)+/, "");
+        if (n === head) break;
+        head = n.trimStart();
+      }
+      head = head.replace(/^／/, "/").trimStart();
+      if (/^\/topic\b/i.test(head)) {
+        console.log("[bridge] /topic ignored — no session, no ACP prompt");
+        return true;
+      }
+
+      const m = line.match(/\/topic\b/i);
+      if (m && m.index !== undefined) {
+        const before = line.slice(0, m.index);
+        if (
+          !/[\u4e00-\u9fff]/.test(before) &&
+          /^[\s`*_~>"'（）【】\[\]\\\-+/=|.,:;!?]*$/.test(before)
+        ) {
+          console.log(
+            "[bridge] /topic ignored (wrapped in markdown, no text before /topic) — no session, no ACP prompt",
+          );
+          return true;
+        }
+      }
+    }
+    // 极短消息：飞书可能把整段包成一句说明 + `` `/topic` ``，上面规则仍够不着
+    if (raw.length <= 120 && /\/topic\b/i.test(raw)) {
+      console.log(
+        "[bridge] /topic ignored (short message, contains /topic) — no session, no ACP prompt",
+      );
+      return true;
+    }
+    return false;
+  }
+
+  private async handleFeishuMessage(msg: FeishuMessage): Promise<void> {
+    if (msg.contentType !== "text" && msg.contentType !== "post") {
+      return;
+    }
+
+    // 在任何 await、群成员校验、SessionManager、ACP 之前丢弃（整条消息当没看见）
+    if (this.shouldIgnoreTopicMessage(msg)) {
+      return;
+    }
+
+    let content = msg.content.trim();
+
+    if (msg.chatType === "group") {
+      const mentioned = this.feishuBot.isBotMentioned(msg);
+      const pairUserBot =
+        !mentioned && (await this.feishuBot.isPairUserBotGroup(msg.chatId));
+      if (!mentioned && !pairUserBot) {
+        if (this.config.bridgeDebug) {
+          console.log(
+            "[bridge:debug] 群消息已收到但未判定为 @ 机器人，已忽略",
+            this.feishuBot.getGroupMentionIgnoredDebug(msg),
+          );
+        }
+        return;
+      }
+      if (this.config.bridgeDebug && pairUserBot) {
+        console.log(
+          "[bridge:debug] 群为 1 用户 + 1 机器人，免 @ 处理",
+          msg.messageId,
+        );
+      }
+      content = this.feishuBot.stripBotMention(content, msg.mentions).trim();
+    }
+
+    if (!content) return;
+
+    const newConv = parseNewConversationCommand(content);
+    const bridgeManagedCommand = newConv;
+    if (bridgeManagedCommand) {
+      try {
+        // ----------------------------------------------------------------
+        // /sessions — list all slots
+        // ----------------------------------------------------------------
+        if (bridgeManagedCommand.kind === "sessions") {
+          await this.handleSessionsList(msg);
+          return;
+        }
+
+        // ----------------------------------------------------------------
+        // /resume — ACP session/load
+        // ----------------------------------------------------------------
+        if (bridgeManagedCommand.kind === "resume") {
+          const session = await this.sessionManager.getActiveSession(
+            msg.chatId,
+            msg.senderId,
+            msg.chatType,
+            this.threadScope(msg),
+          );
+          if (!session) {
+            await this.feishuBot.sendText(
+              msg.chatId,
+              `❌ ${NO_SESSION_HINT}`,
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+            return;
+          }
+          await this.flushPendingSessionNotices(msg);
+          if (!this.acpRuntime.supportsLoadSession) {
+            await this.feishuBot.sendText(
+              msg.chatId,
+              "❌ 当前 Agent 未宣告 `loadSession`，无法执行 `/resume`。",
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+            return;
+          }
+          try {
+            const replayMd = await captureAcpReplayDuring(
+              this.bridgeClient,
+              session.sessionId,
+              () =>
+                this.acpRuntime.loadSession(
+                  session.sessionId,
+                  session.workspaceRoot,
+                ),
+              {
+                showAvailableCommands:
+                  this.config.bridge.showAcpAvailableCommands,
+              },
+            );
+
+            const header =
+              `✅ 已对当前 session 执行 ACP \`session/load\`。\n` +
+              `• sessionId：\`${session.sessionId}\`\n` +
+              `• 工作区：\`${session.workspaceRoot}\`\n\n` +
+              `---\n\n` +
+              `**会话历史回放（适配器推送）**\n\n`;
+
+            const emptyHint =
+              "_（未收到可展示的文本回放：可能历史为空、或仅有非 text 内容块；可设 `ACP_RELOAD_TRACE_LOG=true` 查看入站 `session/update`）_";
+
+            let body = replayMd.trim() ? replayMd.trim() : emptyHint;
+
+            const MAX_TOTAL = 28_000;
+            if (header.length + body.length > MAX_TOTAL) {
+              body =
+                body.slice(0, Math.max(0, MAX_TOTAL - header.length - 120)) +
+                "\n\n_（回放过长，已截断）_";
+            }
+
+            await this.feishuBot.sendText(
+              msg.chatId,
+              header + body,
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+          } catch (err) {
+            await this.feishuBot.sendText(
+              msg.chatId,
+              `❌ /resume 失败:\n${formatJsonRpcLikeError(err)}`,
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+          }
+          return;
+        }
+
+        // ----------------------------------------------------------------
+        // /mode [modeId]
+        // ----------------------------------------------------------------
+        if (bridgeManagedCommand.kind === "mode") {
+          if (!bridgeManagedCommand.modeId) {
+            const snap = this.sessionManager.getSessionSnapshot(
+              msg.chatId,
+              msg.senderId,
+              msg.chatType,
+              this.threadScope(msg),
+            );
+            await this.feishuBot.sendText(
+              msg.chatId,
+              formatModeUsage(
+                snap
+                  ? this.acpRuntime.getSessionModeState(snap.activeSlot.session.sessionId)
+                  : undefined,
+              ),
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+            return;
+          }
+          let sessionId: string | undefined;
+          try {
+            const session = await this.sessionManager.getActiveSession(
+              msg.chatId,
+              msg.senderId,
+              msg.chatType,
+              this.threadScope(msg),
+            );
+            if (!session) {
+              await this.feishuBot.sendText(
+                msg.chatId,
+                `❌ ${NO_SESSION_HINT}`,
+                msg.messageId,
+                this.threadReplyOpts(msg),
+              );
+              return;
+            }
+            sessionId = session.sessionId;
+            await this.flushPendingSessionNotices(msg);
+            const modeState = this.acpRuntime.getSessionModeState(session.sessionId);
+            const resolved = resolveSessionModeInput(
+              bridgeManagedCommand.modeId,
+              modeState,
+            );
+            await this.acpRuntime.setSessionMode(session.sessionId, resolved.modeId);
+            await this.feishuBot.sendText(
+              msg.chatId,
+              `✅ 已切换模式为 \`${resolved.modeId}\`（后续对话将按该模式处理）。`,
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+          } catch (err) {
+            await this.feishuBot.sendText(
+              msg.chatId,
+              formatModeSwitchFailure(
+                err,
+                sessionId
+                  ? this.acpRuntime.getSessionModeState(sessionId)
+                  : undefined,
+              ),
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+          }
+          return;
+        }
+
+        // ----------------------------------------------------------------
+        // /switch [target]
+        // ----------------------------------------------------------------
+        if (bridgeManagedCommand.kind === "switch") {
+          if (bridgeManagedCommand.target === null) {
+            const slot = await this.sessionManager.switchToPreviousSlot(
+              msg.chatId,
+              msg.senderId,
+              msg.chatType,
+              this.threadScope(msg),
+            );
+            await this.flushPendingSessionNotices(msg);
+            const label = slot.name ? ` (${slot.name})` : "";
+            await this.feishuBot.sendText(
+              msg.chatId,
+              `✅ 已切换到上一个 session #${slot.slotIndex}${label}\n工作区：\`${slot.session.workspaceRoot}\``,
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+            const lastTurnCard = this.buildSlotLastTurnCardContent(slot);
+            if (lastTurnCard) {
+              await this.feishuBot.sendCard(
+                msg.chatId,
+                lastTurnCard,
+                msg.messageId,
+                this.threadReplyOpts(msg),
+              );
+            }
+            return;
+          }
+          const slot = await this.sessionManager.switchSlot(
+            msg.chatId,
+            msg.senderId,
+            msg.chatType,
+            bridgeManagedCommand.target,
+            this.threadScope(msg),
+          );
+          await this.flushPendingSessionNotices(msg);
+          const label = slot.name ? ` (${slot.name})` : "";
+          await this.feishuBot.sendText(
+            msg.chatId,
+            `✅ 已切换到 session #${slot.slotIndex}${label}\n工作区：\`${slot.session.workspaceRoot}\``,
+            msg.messageId,
+            this.threadReplyOpts(msg),
+          );
+          const lastTurnCard = this.buildSlotLastTurnCardContent(slot);
+          if (lastTurnCard) {
+            await this.feishuBot.sendCard(
+              msg.chatId,
+              lastTurnCard,
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+          }
+          return;
+        }
+
+        // ----------------------------------------------------------------
+        // /reply [target]
+        // ----------------------------------------------------------------
+        if (bridgeManagedCommand.kind === "reply") {
+          const slot = await this.sessionManager.getSlot(
+            msg.chatId,
+            msg.senderId,
+            msg.chatType,
+            bridgeManagedCommand.target,
+            this.threadScope(msg),
+          );
+          await this.flushPendingSessionNotices(msg);
+          const lastTurnCard = this.buildSlotLastTurnCardContent(slot);
+          if (!lastTurnCard) {
+            const label = slot.name ? ` (${slot.name})` : "";
+            await this.feishuBot.sendText(
+              msg.chatId,
+              `ℹ️ session #${slot.slotIndex}${label} 暂无缓存的上一轮对话。\n\n只有在当前桥接进程里成功完成过一次回复后，才能通过 \`/reply\` 重新发送。`,
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+            return;
+          }
+          await this.feishuBot.sendCard(
+            msg.chatId,
+            lastTurnCard,
+            msg.messageId,
+            this.threadReplyOpts(msg),
+          );
+          return;
+        }
+
+        // ----------------------------------------------------------------
+        // /rename <name>
+        // /rename <target> <name>
+        // ----------------------------------------------------------------
+        if (bridgeManagedCommand.kind === "rename") {
+          if (
+            (typeof bridgeManagedCommand.target === "number" &&
+              isNaN(bridgeManagedCommand.target as number)) ||
+            !bridgeManagedCommand.name.trim()
+          ) {
+            await this.feishuBot.sendText(
+              msg.chatId,
+              "用法：`/rename <新名字>` 或 `/rename <编号或名称> <新名字>`\n\n示例：`/rename backend`、`/rename 2 backend`",
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+            return;
+          }
+          const renamed = await this.sessionManager.renameSlot(
+            msg.chatId,
+            msg.senderId,
+            msg.chatType,
+            bridgeManagedCommand.target,
+            bridgeManagedCommand.name,
+            this.threadScope(msg),
+          );
+          await this.flushPendingSessionNotices(msg);
+          await this.feishuBot.sendText(
+            msg.chatId,
+            `✅ 已将 session #${renamed.slotIndex} 重命名为 \`${renamed.name}\``,
+            msg.messageId,
+            this.threadReplyOpts(msg),
+          );
+          return;
+        }
+
+        // ----------------------------------------------------------------
+        // /close <target>
+        // ----------------------------------------------------------------
+        if (bridgeManagedCommand.kind === "close") {
+          if (
+            typeof bridgeManagedCommand.target === "number" &&
+            isNaN(bridgeManagedCommand.target as number)
+          ) {
+            await this.feishuBot.sendText(
+              msg.chatId,
+              "用法：`/close <编号或名称>` 或 `/close all`\n\n发送 `/sessions` 查看当前所有 session。",
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+            return;
+          }
+          if (bridgeManagedCommand.target === "all") {
+            const { closed } = await this.sessionManager.closeAllSlots(
+              msg.chatId,
+              msg.senderId,
+              msg.chatType,
+              this.threadScope(msg),
+            );
+            await this.flushPendingSessionNotices(msg);
+            const summary = closed
+              .map((s) => {
+                const lab = s.name ? ` (${s.name})` : "";
+                return `#${s.slotIndex}${lab}`;
+              })
+              .join("、");
+            await this.feishuBot.sendText(
+              msg.chatId,
+              `✅ 已关闭本组全部 ${closed.length} 个 session：${summary}\n\n已释放全局配额。请使用 \`/new list\` 与 \`/new <序号或路径>\` 重新创建 session。`,
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+            return;
+          }
+          const { closed, removedEntireGroup } = await this.sessionManager.closeSlot(
+            msg.chatId,
+            msg.senderId,
+            msg.chatType,
+            bridgeManagedCommand.target,
+            this.threadScope(msg),
+          );
+          await this.flushPendingSessionNotices(msg);
+          const label = closed.name ? ` (${closed.name})` : "";
+          const tail = removedEntireGroup
+            ? "\n\n该聊天/话题下已无 session，已释放全局配额。请使用 `/new list` 与 `/new <序号或路径>` 重新创建。"
+            : "";
+          await this.feishuBot.sendText(
+            msg.chatId,
+            `✅ 已关闭 session #${closed.slotIndex}${label}${tail}`,
+            msg.messageId,
+            this.threadReplyOpts(msg),
+          );
+          return;
+        }
+
+        // ----------------------------------------------------------------
+        // /new — workspace presets list management (no session creation)
+        // ----------------------------------------------------------------
+        if (bridgeManagedCommand.kind === "new") {
+          if (bridgeManagedCommand.variant === "list") {
+            const presets = this.presetsStore.getPresets();
+            const lines =
+              presets.length > 0
+                ? presets.map((p, i) => `${i + 1}. \`${p}\``).join("\n")
+                : "（尚为空）";
+            await this.feishuBot.sendText(
+              msg.chatId,
+              `📋 工作区快捷列表（使用 \`/new <序号>\` 新建并切换）。\n\n${lines}\n\n添加：\`/new add-list <路径>\`\n删除：\`/new remove-list <序号>\``,
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+            return;
+          }
+          if (bridgeManagedCommand.variant === "remove-list") {
+            if (bridgeManagedCommand.index < 1) {
+              await this.feishuBot.sendText(
+                msg.chatId,
+                "用法：`/new remove-list <序号>`（序号见 `/new list`）",
+                msg.messageId,
+                this.threadReplyOpts(msg),
+              );
+              return;
+            }
+            const removed = await this.presetsStore.removePresetAt(
+              bridgeManagedCommand.index,
+            );
+            const list = this.presetsStore.getPresets();
+            const lines = list.map((p, i) => `${i + 1}. \`${p}\``).join("\n");
+            await this.feishuBot.sendText(
+              msg.chatId,
+              removed
+                ? `✅ 已删除序号 ${bridgeManagedCommand.index}。\n\n${list.length ? lines : "（列表已空）"}`
+                : `❌ 无序号 ${bridgeManagedCommand.index}。请先 \`/new list\` 查看当前列表。`,
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+            return;
+          }
+          if (bridgeManagedCommand.variant === "add-list") {
+            if (!bridgeManagedCommand.path.trim()) {
+              await this.feishuBot.sendText(
+                msg.chatId,
+                "用法：`/new add-list <目录路径>`",
+                msg.messageId,
+                this.threadReplyOpts(msg),
+              );
+              return;
+            }
+            const abs = await resolveAllowedWorkspaceDir(
+              bridgeManagedCommand.path,
+              this.config,
+            );
+            const added = await this.presetsStore.addPreset(abs);
+            const list = this.presetsStore.getPresets();
+            const lines = list.map((p, i) => `${i + 1}. \`${p}\``).join("\n");
+            await this.feishuBot.sendText(
+              msg.chatId,
+              added
+                ? `✅ 已加入列表。\n\n${lines}`
+                : `ℹ️ 该路径已在列表中，未重复添加。\n\n${lines}`,
+              msg.messageId,
+              this.threadReplyOpts(msg),
+            );
+            return;
+          }
+
+          // /new — default（仅 --name 无路径）/ workspace / preset：新建 slot 并切换
+          let workspaceAbs: string;
+          const slotName = bridgeManagedCommand.name;
+          switch (bridgeManagedCommand.variant) {
+            case "default":
+              await this.feishuBot.sendText(
+                msg.chatId,
+                "❌ 创建 session 须指定工作区。请 `/new list` 查看列表后用 `/new <序号>`，或使用 `/new <目录绝对路径>`（可与 `--name` 组合，例如 `/new 1 --name backend`）。",
+                msg.messageId,
+                this.threadReplyOpts(msg),
+              );
+              return;
+            case "workspace":
+              workspaceAbs = await resolveAllowedWorkspaceDir(
+                bridgeManagedCommand.path,
+                this.config,
+              );
+              break;
+            case "preset": {
+              const idx = bridgeManagedCommand.index;
+              if (idx < 1) {
+                await this.feishuBot.sendText(
+                  msg.chatId,
+                  "❌ 序号须为 ≥1 的整数。",
+                  msg.messageId,
+                  this.threadReplyOpts(msg),
+                );
+                return;
+              }
+              const p = this.presetsStore.getByIndex(idx);
+              if (!p) {
+                await this.feishuBot.sendText(
+                  msg.chatId,
+                  `❌ 列表中无序号 ${idx}。请先发送 \`/new list\` 查看。`,
+                  msg.messageId,
+                  this.threadReplyOpts(msg),
+                );
+                return;
+              }
+              workspaceAbs = await resolveAllowedWorkspaceDir(p, this.config);
+              break;
+            }
+            default:
+              return;
+          }
+
+          const result = await this.sessionManager.createNewSlot(
+            msg.chatId,
+            msg.senderId,
+            msg.chatType,
+            workspaceAbs,
+            slotName,
+            this.threadScope(msg),
+          );
+          await this.flushPendingSessionNotices(msg);
+          const nameLabel = result.name ? ` (${result.name})` : "";
+          await this.feishuBot.sendText(
+            msg.chatId,
+            `✅ 已新建并切换到 session #${result.slotIndex}${nameLabel}\n工作区：\`${result.workspaceRoot}\`\n\n发送 \`/sessions\` 查看所有 session。`,
+            msg.messageId,
+            this.threadReplyOpts(msg),
+          );
+        }
+      } catch (e) {
+        await this.feishuBot.sendText(
+          msg.chatId,
+          `❌ ${e instanceof Error ? e.message : String(e)}`,
+          msg.messageId,
+          this.threadReplyOpts(msg),
+        );
+      }
+      return;
+    }
+
+    const statusTrim = content.trim();
+    if (
+      statusTrim === "/状态" ||
+      statusTrim.toLowerCase() === "/status"
+    ) {
+      const stats = this.sessionManager.getStats();
+      const snap = this.sessionManager.getSessionSnapshot(
+        msg.chatId,
+        msg.senderId,
+        msg.chatType,
+        this.threadScope(msg),
+      );
+      const sid = snap?.activeSlot.session.sessionId;
+      const currentModeId = snap
+        ? this.acpRuntime.getSessionModeState(snap.activeSlot.session.sessionId)
+            ?.currentModeId
+        : undefined;
+      let body = `📊 活跃/内存 slot: ${stats.active}/${stats.total}`;
+      body += `\n• ACP：Claude Code（claude-agent-acp）`;
+      if (currentModeId) {
+        body += `\n• 当前模式：\`${currentModeId}\``;
+      }
+      if (sid) {
+        body += `\n• ACP / SDK sessionId：\`${sid}\`\n  （与 Claude Agent SDK 会话 id 一致，可用于在本机排查与恢复）`;
+      } else {
+        body += "\n• ACP sessionId：暂无（尚无活跃 session）";
+      }
+      if (this.config.bridgeDebug) {
+        const idleLabel = snap
+          ? snap.idleExpiresInMs === null
+            ? "永不过期"
+            : `${Math.round(snap.idleExpiresInMs / 60_000)} 分钟`
+          : "—";
+        const bridgeIdlePolicy = formatDurationMs(
+          this.config.bridge.sessionIdleTimeoutMs,
+        );
+        const backendPolicy = `bridge=${bridgeIdlePolicy} / claude-agent-acp=SDK-managed`;
+        const slot = snap?.activeSlot;
+        const availableModeIds =
+          (
+            slot
+              ? this.acpRuntime.getSessionModeState(slot.session.sessionId)?.availableModes ??
+                []
+              : []
+          )
+            .map((mode) => mode.modeId)
+            .join(", ");
+        body += `\n\n[调试 BRIDGE_DEBUG]\n• ACP spawn: ${this.config.acp.spawnCommand} ${this.config.acp.spawnArgs.join(" ")}\n• sessionKey: ${snap?.sessionKey ?? "(尚无)"}\n• threadId: ${this.threadScope(msg) ?? "（主会话区）"}\n• 活跃 slot: #${slot?.slotIndex ?? "—"}${slot?.name ? ` (${slot.name})` : ""}\n• ACP sessionId: ${slot?.session.sessionId ?? "—"}\n• 当前模式: ${currentModeId ?? "—"}\n• 可用模式: ${availableModeIds || "—"}\n• 会话 cwd: ${slot?.session.workspaceRoot ?? "—"}\n• 空闲过期约: ${idleLabel}\n• 会话策略: ${backendPolicy}\n• ACP 子进程 cwd（allowlist 首项）: ${this.config.acp.workspaceRoot}\n• 允许根: ${this.config.acp.allowedWorkspaceRoots.join(", ")}\n• 映射文件: ${this.config.bridge.sessionStorePath}\n• loadSession: ${this.acpRuntime.supportsLoadSession}\n• LOG_LEVEL: ${this.config.logLevel}`;
+      }
+      await this.feishuBot.sendText(msg.chatId, body, msg.messageId, this.threadReplyOpts(msg));
+      return;
+    }
+
+    const modelMatch = content.trim().match(/^\/model(?:\s+(\S+))?$/i);
+    if (modelMatch) {
+      const modelId = modelMatch[1]?.trim();
+      if (!modelId) {
+        const snap = this.sessionManager.getSessionSnapshot(
+          msg.chatId,
+          msg.senderId,
+          msg.chatType,
+          this.threadScope(msg),
+        );
+        await this.feishuBot.sendText(
+          msg.chatId,
+          formatModelUsage(
+            snap
+              ? this.acpRuntime.getSessionModelState(snap.activeSlot.session.sessionId)
+              : undefined,
+            { officialNumbered: false },
+          ),
+          msg.messageId,
+          this.threadReplyOpts(msg),
+        );
+        return;
+      }
+      let sessionId: string | undefined;
+      const officialNumbered = false;
+      try {
+        const session = await this.sessionManager.getActiveSession(
+          msg.chatId,
+          msg.senderId,
+          msg.chatType,
+          this.threadScope(msg),
+        );
+        if (!session) {
+          await this.feishuBot.sendText(
+            msg.chatId,
+            `❌ ${NO_SESSION_HINT}`,
+            msg.messageId,
+            this.threadReplyOpts(msg),
+          );
+          return;
+        }
+        sessionId = session.sessionId;
+        await this.flushPendingSessionNotices(msg);
+        const modelState = this.acpRuntime.getSessionModelState(session.sessionId);
+        const resolved =
+          officialNumbered
+            ? resolveOfficialModelSelectorInput(modelId, modelState)
+            : { modelId };
+        await this.acpRuntime.setSessionModel(session.sessionId, resolved.modelId);
+        const okText =
+          resolved.pickedByIndex != null
+            ? `✅ 已按序号 ${resolved.pickedByIndex} 切换为 \`${resolved.modelId}\`（后续对话将使用该模型）。`
+            : `✅ 已切换模型为 \`${resolved.modelId}\`（后续对话将使用该模型）。`;
+        await this.feishuBot.sendText(
+          msg.chatId,
+          okText,
+          msg.messageId,
+          this.threadReplyOpts(msg),
+        );
+      } catch (err) {
+        await this.feishuBot.sendText(
+          msg.chatId,
+          formatModelSwitchFailure(
+            err,
+            sessionId
+              ? this.acpRuntime.getSessionModelState(sessionId)
+              : undefined,
+            officialNumbered ? { officialNumbered: true } : undefined,
+          ),
+          msg.messageId,
+          this.threadReplyOpts(msg),
+        );
+      }
+      return;
+    }
+
+    // Prompt key is scoped to the active slot so different slots can run in parallel,
+    // but the same slot is still serialized.
+    const sessionKey = this.feishuSessionKey(msg);
+
+    // Peek at current active slot index for the prompt key
+    const snap = this.sessionManager.getSessionSnapshot(
+      msg.chatId,
+      msg.senderId,
+      msg.chatType,
+      this.threadScope(msg),
+    );
+    const promptKey = snap
+      ? `${sessionKey}:${snap.activeSlot.slotIndex}`
+      : sessionKey;
+
+    if (this.activePrompts.has(promptKey)) {
+      await this.feishuBot.sendText(
+        msg.chatId,
+        "⏳ 上一个请求还在处理中，请稍候...",
+        msg.messageId,
+        this.threadReplyOpts(msg),
+      );
+      return;
+    }
+
+    try {
+      this.activePrompts.add(promptKey);
+
+      const session = await this.sessionManager.getActiveSession(
+        msg.chatId,
+        msg.senderId,
+        msg.chatType,
+        this.threadScope(msg),
+      );
+      if (!session) {
+        await this.feishuBot.sendText(
+          msg.chatId,
+          NO_SESSION_HINT,
+          msg.messageId,
+          this.threadReplyOpts(msg),
+        );
+        return;
+      }
+      await this.flushPendingSessionNotices(msg);
+
+      const msgForPrompt: FeishuMessage = {
+        ...msg,
+        content,
+      };
+
+      const lastReply = await this.conversation.handleUserPrompt(msgForPrompt, session);
+      if (lastReply) {
+        this.sessionManager.setSlotLastTurn(
+          msg.chatId,
+          msg.senderId,
+          msg.chatType,
+          session.sessionId,
+          content,
+          lastReply,
+          this.threadScope(msg),
+        );
+      }
+    } catch (err) {
+      console.error(
+        `[bridge] Error processing message from ${msg.senderId}:`,
+        err,
+      );
+      await this.feishuBot
+        .sendText(
+          msg.chatId,
+          `❌ 处理出错: ${err instanceof Error ? err.message : String(err)}`,
+          msg.messageId,
+          this.threadReplyOpts(msg),
+        )
+        .catch(() => {});
+    } finally {
+      this.activePrompts.delete(promptKey);
+    }
+  }
+
+  private async handleSessionsList(msg: FeishuMessage): Promise<void> {
+    const slots = await this.sessionManager.listSlots(
+      msg.chatId,
+      msg.senderId,
+      msg.chatType,
+      this.threadScope(msg),
+    );
+    await this.flushPendingSessionNotices(msg);
+    if (slots.length === 0) {
+      await this.feishuBot.sendText(
+        msg.chatId,
+        NO_SESSION_HINT,
+        msg.messageId,
+        this.threadReplyOpts(msg),
+      );
+      return;
+    }
+    const lines = slots.map((s) => {
+      const active = s.isActive ? " ◀ 当前" : "";
+      const name = s.name ? ` (${s.name})` : "";
+      const modeId =
+        this.acpRuntime.getSessionModeState(s.sessionId)?.currentModeId ?? "";
+      const modeLine = modeId ? `\n  模式：\`${modeId}\`` : "";
+      return `#${s.slotIndex}${name}${active}\n  工作区：\`${s.workspaceRoot}\`${modeLine}`;
+    });
+    await this.feishuBot.sendText(
+      msg.chatId,
+      `📋 当前所有 session（共 ${slots.length} 个；# 为槽位编号，关闭后不会复用，故可能与数量连续不一致）：\n\n${lines.join("\n\n")}\n\n• \`/new list\` / \`/new <序号>\` / \`/new <路径>\` — 新建 session\n• \`/switch <编号或名称>\` — 切换\n• \`/reply [编号或名称]\` — 重发上一轮缓存回复\n• \`/resume\` — 对当前 session 执行 ACP \`session/load\`（测试/恢复）\n• \`/mode <模式ID>\` — 切换当前 session 模式\n• \`/rename <新名字>\` — 重命名当前 session\n• \`/rename <编号或名称> <新名字>\` — 重命名指定 session\n• \`/close <编号或名称>\` — 关闭\n• \`/close all\` — 关闭本组全部\n• \`/topic …\` — 仅发飞书、不发给 Agent（便于话题内写标题）`,
+      msg.messageId,
+      this.threadReplyOpts(msg),
+    );
+  }
+
+  async stop(): Promise<void> {
+    if (this.cleanupInterval) {
+      clearInterval(this.cleanupInterval);
+      this.cleanupInterval = null;
+    }
+    await this.feishuBot.stop();
+    await this.acpRuntime.stop();
+    console.log("[bridge] Service stopped");
+  }
+}

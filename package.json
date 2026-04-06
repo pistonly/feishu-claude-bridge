@@ -1,0 +1,29 @@
+{
+  "name": "feishu-claude-bridge",
+  "version": "1.0.0",
+  "description": "飞书桥接服务：通过飞书控制 Claude Code（@agentclientprotocol/claude-agent-acp / ACP）",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "dev:restart": "bash scripts/bridge-dev.sh"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "0.18.0",
+    "@larksuiteoapi/node-sdk": "^1.59.0",
+    "commander": "^14.0.2",
+    "dotenv": "^17.3.1",
+    "https-proxy-agent": "^8.0.0",
+    "uuid": "^13.0.0",
+    "winston": "^3.19.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

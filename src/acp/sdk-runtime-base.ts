@@ -1,0 +1,497 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import * as path from "node:path";
+import * as readline from "node:readline";
+import { Readable, Writable } from "node:stream";
+import {
+  ClientSideConnection,
+  ndJsonStream,
+  PROTOCOL_VERSION,
+  type InitializeResponse,
+} from "@agentclientprotocol/sdk";
+import type { Config } from "../config.js";
+import { FeishuBridgeClient } from "./feishu-bridge-client.js";
+import type {
+  AcpBackend,
+  AcpModeInfo,
+  AcpModelInfo,
+  AcpNewSessionOptions,
+  AcpNewSessionResult,
+  AcpPromptResult,
+  AcpSessionModeState,
+  AcpSessionModelState,
+  BridgeAcpRuntime,
+} from "./runtime-contract.js";
+
+type PromptParams = Parameters<ClientSideConnection["prompt"]>[0];
+type NewSessionParams = Parameters<ClientSideConnection["newSession"]>[0];
+type LoadSessionParams = Parameters<ClientSideConnection["loadSession"]>[0];
+type PromptResponse = Awaited<ReturnType<ClientSideConnection["prompt"]>>;
+type NewSessionResponse = Awaited<ReturnType<ClientSideConnection["newSession"]>>;
+
+interface SpawnSpec {
+  command: string;
+  args: string[];
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  label: string;
+}
+
+/** 调试打印 env 时对疑似敏感变量名脱敏 */
+function redactEnvForLog(env: NodeJS.ProcessEnv): Record<string, string | undefined> {
+  const sensitive = /secret|password|token|credential|authorization|api_?key|private/i;
+  const out: Record<string, string | undefined> = {};
+  for (const key of Object.keys(env).sort()) {
+    const v = env[key];
+    out[key] = sensitive.test(key) && v ? "***" : v;
+  }
+  return out;
+}
+
+export abstract class SdkAcpRuntimeBase implements BridgeAcpRuntime {
+  readonly bridgeClient: FeishuBridgeClient;
+  protected readonly config: Config;
+  protected child: ChildProcess | null = null;
+  protected connection: ClientSideConnection | null = null;
+  protected initResult: InitializeResponse | null = null;
+  private readonly sessionModeStates = new Map<string, AcpSessionModeState>();
+  private readonly sessionModelStates = new Map<string, AcpSessionModelState>();
+
+  protected constructor(
+    config: Config,
+    handler: FeishuBridgeClient,
+  ) {
+    this.config = config;
+    this.bridgeClient = handler;
+    if (typeof handler.on === "function") {
+      handler.on("acp", (ev) => {
+        if (ev.type !== "current_mode_update") return;
+        const current = this.sessionModeStates.get(ev.sessionId);
+        this.sessionModeStates.set(ev.sessionId, {
+          currentModeId: ev.modeId,
+          availableModes: current?.availableModes.map((mode) => ({ ...mode })) ?? [],
+        });
+      });
+    }
+  }
+
+  abstract readonly backend: AcpBackend;
+
+  get initializeResult(): InitializeResponse | null {
+    return this.initResult;
+  }
+
+  getSessionModeState(sessionId: string): AcpSessionModeState | undefined {
+    const state = this.sessionModeStates.get(sessionId);
+    if (!state) return undefined;
+    return {
+      currentModeId: state.currentModeId,
+      availableModes: state.availableModes.map((mode) => ({ ...mode })),
+    };
+  }
+
+  getSessionModelState(sessionId: string): AcpSessionModelState | undefined {
+    const state = this.sessionModelStates.get(sessionId);
+    if (!state) return undefined;
+    return {
+      currentModelId: state.currentModelId,
+      availableModels: state.availableModels.map((model) => ({ ...model })),
+    };
+  }
+
+  get supportsLoadSession(): boolean {
+    return this.initResult?.agentCapabilities?.loadSession === true;
+  }
+
+  protected get supportsListSessions(): boolean {
+    const list = this.initResult?.agentCapabilities?.sessionCapabilities?.list;
+    return list != null && typeof list === "object";
+  }
+
+  supportsCloseSession(): boolean {
+    const c = this.initResult?.agentCapabilities?.sessionCapabilities?.close;
+    return c != null && typeof c === "object";
+  }
+
+  protected abstract createSpawnSpec(): SpawnSpec;
+
+  protected buildPromptParams(sessionId: string, text: string): PromptParams {
+    return {
+      sessionId,
+      prompt: [{ type: "text", text }],
+    } as PromptParams;
+  }
+
+  protected buildNewSessionParams(
+    cwd: string,
+    _options?: AcpNewSessionOptions,
+  ): NewSessionParams {
+    return {
+      cwd,
+      mcpServers: [],
+    } as NewSessionParams;
+  }
+
+  protected extractNewSessionResult(
+    res: NewSessionResponse,
+    _options?: AcpNewSessionOptions,
+  ): AcpNewSessionResult {
+    return { sessionId: res.sessionId };
+  }
+
+  protected buildLoadSessionParams(
+    sessionId: string,
+    cwd: string,
+  ): LoadSessionParams {
+    return {
+      sessionId,
+      cwd,
+      mcpServers: [],
+    };
+  }
+
+  protected updateSessionModelState(
+    sessionId: string,
+    rawModels: unknown,
+  ): void {
+    const next = this.normalizeSessionModelState(rawModels);
+    if (next) {
+      this.sessionModelStates.set(sessionId, next);
+    }
+  }
+
+  protected deleteSessionModelState(sessionId: string): void {
+    this.sessionModelStates.delete(sessionId);
+  }
+
+  protected updateSessionModeState(
+    sessionId: string,
+    rawModes: unknown,
+  ): void {
+    const next = this.normalizeSessionModeState(rawModes);
+    if (next) {
+      this.sessionModeStates.set(sessionId, next);
+    }
+  }
+
+  protected deleteSessionModeState(sessionId: string): void {
+    this.sessionModeStates.delete(sessionId);
+  }
+
+  private normalizeSessionModelState(rawModels: unknown): AcpSessionModelState | undefined {
+    if (!rawModels || typeof rawModels !== "object") {
+      return undefined;
+    }
+    const models = rawModels as {
+      currentModelId?: unknown;
+      availableModels?: unknown;
+    };
+    const availableModelsRaw = Array.isArray(models.availableModels)
+      ? models.availableModels
+      : [];
+    const availableModels: AcpModelInfo[] = [];
+    const seen = new Set<string>();
+    for (const item of availableModelsRaw) {
+      if (!item || typeof item !== "object") continue;
+      const model = item as { modelId?: unknown; name?: unknown };
+      const modelId =
+        typeof model.modelId === "string" ? model.modelId.trim() : "";
+      if (!modelId || seen.has(modelId)) continue;
+      seen.add(modelId);
+      const normalized: AcpModelInfo = { modelId };
+      if (typeof model.name === "string" && model.name.trim()) {
+        normalized.name = model.name.trim();
+      }
+      availableModels.push(normalized);
+    }
+    const currentModelId =
+      typeof models.currentModelId === "string" && models.currentModelId.trim()
+        ? models.currentModelId.trim()
+        : undefined;
+    if (!currentModelId && availableModels.length === 0) {
+      return undefined;
+    }
+    return {
+      currentModelId,
+      availableModels,
+    };
+  }
+
+  private normalizeSessionModeState(rawModes: unknown): AcpSessionModeState | undefined {
+    if (!rawModes || typeof rawModes !== "object") {
+      return undefined;
+    }
+    const modes = rawModes as {
+      currentModeId?: unknown;
+      availableModes?: unknown;
+    };
+    const availableModesRaw = Array.isArray(modes.availableModes)
+      ? modes.availableModes
+      : [];
+    const availableModes: AcpModeInfo[] = [];
+    const seen = new Set<string>();
+    for (const item of availableModesRaw) {
+      if (!item || typeof item !== "object") continue;
+      const mode = item as {
+        id?: unknown;
+        name?: unknown;
+        description?: unknown;
+      };
+      const modeId = typeof mode.id === "string" ? mode.id.trim() : "";
+      if (!modeId || seen.has(modeId)) continue;
+      seen.add(modeId);
+      const normalized: AcpModeInfo = { modeId };
+      if (typeof mode.name === "string" && mode.name.trim()) {
+        normalized.name = mode.name.trim();
+      }
+      if (typeof mode.description === "string" && mode.description.trim()) {
+        normalized.description = mode.description.trim();
+      }
+      availableModes.push(normalized);
+    }
+    const currentModeId =
+      typeof modes.currentModeId === "string" && modes.currentModeId.trim()
+        ? modes.currentModeId.trim()
+        : undefined;
+    if (!currentModeId && availableModes.length === 0) {
+      return undefined;
+    }
+    return {
+      currentModeId,
+      availableModes,
+    };
+  }
+
+  protected async logPromptNullDiagnostics(
+    sessionId: string,
+    conn: ClientSideConnection,
+  ): Promise<void> {
+    const snap: Record<string, unknown> = {
+      backend: this.backend,
+      sessionId,
+      connectionAborted: conn.signal.aborted,
+      adapterChildMissing: this.child == null,
+      adapterPid: this.child?.pid,
+      adapterKilled: this.child?.killed === true,
+      agentAdvertisesListSessions: this.supportsListSessions,
+      agentAdvertisesLoadSession: this.supportsLoadSession,
+    };
+    if (this.child) {
+      snap.adapterExitCode = this.child.exitCode;
+      snap.adapterSignal = this.child.signalCode;
+    }
+    if (this.supportsListSessions) {
+      try {
+        const listed = await conn.listSessions({});
+        const ids = listed.sessions.map((s: { sessionId: string }) => s.sessionId);
+        snap.listSessionsCount = listed.sessions.length;
+        snap.promptSessionIdInAgentList = ids.includes(sessionId);
+        snap.agentSessionIdsSample = ids.slice(0, 12);
+      } catch (e) {
+        snap.listSessionsError = e instanceof Error ? e.message : String(e);
+      }
+    } else {
+      snap.listSessions = "agent_did_not_advertise_session_list";
+    }
+    console.warn(
+      "[acp] session/prompt 返回 null（无 stopReason，可观测快照）:",
+      JSON.stringify(snap),
+    );
+  }
+
+  async start(): Promise<void> {
+    if (this.child) {
+      throw new Error("ACP runtime already running");
+    }
+
+    const spec = this.createSpawnSpec();
+    const runtimeEnv = spec.env ?? { ...process.env };
+    if (this.config.bridgeDebug || this.config.logLevel === "debug") {
+      console.log(
+        `[acp] spawn backend=${this.backend} cwd=${spec.cwd} command=${spec.command} args=${JSON.stringify(spec.args)}`,
+      );
+      console.log(
+        "[acp] spawn env (敏感键名已脱敏，需完整明文可临时改 redactEnvForLog):",
+        JSON.stringify(redactEnvForLog(runtimeEnv), null, 2),
+      );
+    }
+
+    const child = spawn(spec.command, spec.args, {
+      cwd: spec.cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: runtimeEnv,
+    });
+
+    this.child = child;
+
+    child.on("error", (err) => {
+      console.error(`[acp] ${spec.label} process error:`, err);
+    });
+
+    child.on("close", (code, signal) => {
+      console.log(
+        `[acp] ${spec.label} exited code=${code} signal=${signal}`,
+      );
+      this.child = null;
+      this.connection = null;
+    });
+
+    if (child.stderr) {
+      const rl = readline.createInterface({ input: child.stderr });
+      rl.on("line", (line) => {
+        if (this.config.logLevel === "debug") {
+          console.warn("[acp stderr]", line);
+        } else if (line.toLowerCase().includes("error")) {
+          console.warn("[acp stderr]", line);
+        }
+      });
+    }
+
+    if (!child.stdin || !child.stdout) {
+      throw new Error(`${spec.label} missing stdio pipes`);
+    }
+
+    const toAgent = Writable.toWeb(child.stdin) as unknown as WritableStream<Uint8Array>;
+    const fromAgent = Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>;
+    const stream = ndJsonStream(toAgent, fromAgent);
+    this.connection = new ClientSideConnection(
+      () => this.bridgeClient,
+      stream,
+    );
+  }
+
+  async initializeAndAuth(): Promise<void> {
+    const conn = this.connection;
+    if (!conn) throw new Error("ACP not started");
+
+    this.initResult = await conn.initialize({
+      protocolVersion: PROTOCOL_VERSION,
+      clientCapabilities: {
+        fs: {
+          readTextFile: true,
+          writeTextFile: true,
+        },
+        terminal: false,
+      },
+      clientInfo: {
+        name: "feishu-claude-bridge",
+        version: "1.0.0",
+      },
+    });
+
+    // claude-agent-acp 使用本机 Claude Code / Anthropic 登录，不由 bridge 侧 cursor_login。
+    // 可选：`authenticate({ methodId: "gateway", _meta })` 需客户端声明 gateway 能力；默认跳过。
+  }
+
+  async newSession(
+    cwd?: string,
+    options?: AcpNewSessionOptions,
+  ): Promise<AcpNewSessionResult> {
+    const conn = this.connection;
+    if (!conn) throw new Error("ACP not started");
+    const dir = path.resolve(cwd ?? this.config.acp.workspaceRoot);
+    const res = await conn.newSession(this.buildNewSessionParams(dir, options));
+    this.updateSessionModeState(res.sessionId, (res as { modes?: unknown }).modes);
+    this.updateSessionModelState(res.sessionId, (res as { models?: unknown }).models);
+    return this.extractNewSessionResult(res, options);
+  }
+
+  async loadSession(sessionId: string, cwd: string): Promise<void> {
+    const conn = this.connection;
+    if (!conn) throw new Error("ACP not started");
+    if (!this.supportsLoadSession) {
+      throw new Error("Agent does not advertise loadSession");
+    }
+    const dir = path.resolve(cwd);
+    if (this.config.acpReloadTraceLog) {
+      console.log(
+        `[acp reload-trace] session/load begin backend=${this.backend} sessionId=${sessionId} cwd=${dir}`,
+      );
+    }
+    const t0 = this.config.acpReloadTraceLog ? Date.now() : 0;
+    try {
+      const res = await conn.loadSession(this.buildLoadSessionParams(sessionId, dir));
+      this.updateSessionModeState(sessionId, (res as { modes?: unknown }).modes);
+      this.updateSessionModelState(sessionId, (res as { models?: unknown }).models);
+      if (this.config.acpReloadTraceLog) {
+        console.log(
+          `[acp reload-trace] session/load ok backend=${this.backend} sessionId=${sessionId} elapsedMs=${Date.now() - t0}`,
+        );
+      }
+    } catch (e) {
+      if (this.config.acpReloadTraceLog) {
+        console.warn(
+          `[acp reload-trace] session/load FAILED backend=${this.backend} sessionId=${sessionId} elapsedMs=${Date.now() - t0}`,
+          e instanceof Error ? e.message : e,
+        );
+      }
+      throw e;
+    }
+  }
+
+  async prompt(sessionId: string, text: string): Promise<AcpPromptResult> {
+    const conn = this.connection;
+    if (!conn) throw new Error("ACP not started");
+    const res = await conn.prompt(this.buildPromptParams(sessionId, text));
+    if (res == null) {
+      await this.logPromptNullDiagnostics(sessionId, conn);
+      return { stopReason: "unknown" };
+    }
+    return { stopReason: String((res as PromptResponse).stopReason) };
+  }
+
+  async setSessionMode(sessionId: string, modeId: string): Promise<void> {
+    const conn = this.connection;
+    if (!conn) throw new Error("ACP not started");
+    await conn.setSessionMode({ sessionId, modeId });
+    const current = this.sessionModeStates.get(sessionId);
+    this.sessionModeStates.set(sessionId, {
+      currentModeId: modeId,
+      availableModes: current?.availableModes.map((mode) => ({ ...mode })) ?? [],
+    });
+  }
+
+  async setSessionModel(sessionId: string, modelId: string): Promise<void> {
+    const conn = this.connection;
+    if (!conn) throw new Error("ACP not started");
+    await conn.unstable_setSessionModel({ sessionId, modelId });
+    const current = this.sessionModelStates.get(sessionId);
+    this.sessionModelStates.set(sessionId, {
+      currentModelId: modelId,
+      availableModels: current?.availableModels.map((model) => ({ ...model })) ?? [],
+    });
+  }
+
+  async cancelSession(sessionId: string): Promise<void> {
+    const conn = this.connection;
+    if (!conn) return;
+    try {
+      await conn.cancel({ sessionId });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    const conn = this.connection;
+    this.deleteSessionModeState(sessionId);
+    this.deleteSessionModelState(sessionId);
+    if (!conn || !this.supportsCloseSession()) return;
+    try {
+      await conn.unstable_closeSession({ sessionId });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (this.child) {
+      this.child.stdin?.end();
+      this.child.kill();
+      this.child = null;
+    }
+    this.connection = null;
+    this.initResult = null;
+    this.sessionModeStates.clear();
+    this.sessionModelStates.clear();
+  }
+}
