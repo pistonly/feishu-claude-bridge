@@ -6,7 +6,7 @@
 
 | 含义 | 环境变量 | 默认 |
 |------|-----------|------|
-| 允许作为会话工作区的根路径列表（**必填**） | `BRIDGE_WORK_ALLOWLIST`（兼容 `CURSOR_WORK_ALLOWLIST`） | 无；须显式配置，至少一项 |
+| 允许作为会话工作区的根路径列表（**必填**） | `BRIDGE_WORK_ALLOWLIST` | 无；须显式配置，至少一项 |
 | ACP 子进程 `spawn` 的 `cwd` | （派生） | 取 **允许列表中第一项**；与各 session 的 `cwd` 独立 |
 | 启动 ACP 的完整命令 | `CLAUDE_AGENT_ACP_COMMAND` | `npx -y @agentclientprotocol/claude-agent-acp` |
 | 追加到 ACP 命令的参数 | `CLAUDE_AGENT_ACP_EXTRA_ARGS` | 无 |

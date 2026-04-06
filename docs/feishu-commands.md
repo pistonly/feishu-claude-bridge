@@ -44,7 +44,7 @@
 
 **等价命令**：`/new`（同 `/new list`）、`/new list`、`/new <路径>`、`/new <快捷序号>`
 
-**作用**：在当前聊天下**新建一个 session** 并自动切换到它，旧 session 保持 ACP 连接。工作区须落在 **`BRIDGE_WORK_ALLOWLIST`**（或兼容的 **`CURSOR_WORK_ALLOWLIST`**）配置的允许根之下。
+**作用**：在当前聊天下**新建一个 session** 并自动切换到它，旧 session 保持 ACP 连接。工作区须落在 **`BRIDGE_WORK_ALLOWLIST`** 配置的允许根之下。
 
 **用法**：
 
@@ -309,7 +309,7 @@
 
 | 变量 | 与命令的关系 |
 |------|----------------|
-| `BRIDGE_WORK_ALLOWLIST` | **必填**（兼容 `CURSOR_WORK_ALLOWLIST`）；逗号分隔绝对路径；ACP 子进程 spawn 的 cwd 为列表首项。 |
+| `BRIDGE_WORK_ALLOWLIST` | **必填** ；逗号分隔绝对路径；ACP 子进程 spawn 的 cwd 为列表首项。 |
 | `BRIDGE_WORK_PRESETS_FILE` | 可选；`/new list` 快捷列表 JSON 路径。 |
 | `BRIDGE_WORK_PRESETS` | 可选；列表为空时的首次种子路径（逗号分隔）。 |
 | `SESSION_IDLE_TIMEOUT_MS` | 可选；控制 session 空闲多久后视为过期。设为 `0` 或 `infinity` 表示永不过期。 |
