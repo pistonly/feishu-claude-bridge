@@ -8,7 +8,7 @@
 |------|-----------|------|
 | 允许作为会话工作区的根路径列表（**必填**） | `BRIDGE_WORK_ALLOWLIST` | 无；须显式配置，至少一项 |
 | ACP 子进程 `spawn` 的 `cwd` | （派生） | 取 **允许列表中第一项**；与各 session 的 `cwd` 独立 |
-| 启动 ACP 的完整命令 | `CLAUDE_AGENT_ACP_COMMAND` | `npx -y @agentclientprotocol/claude-agent-acp` |
+| 启动 ACP 的完整命令 | `CLAUDE_AGENT_ACP_COMMAND` | 存在 `packages/claude-agent-acp/dist/index.js` 时默认 `node <该路径>`，否则 `npx -y @agentclientprotocol/claude-agent-acp` |
 | 追加到 ACP 命令的参数 | `CLAUDE_AGENT_ACP_EXTRA_ARGS` | 无 |
 | 飞书 ↔ ACP 会话映射持久化 JSON | `BRIDGE_SESSION_STORE` | `~/.feishu-claude-bridge/.feishu-bridge-sessions.json` |
 | `/new list` 快捷工作区列表 JSON | `BRIDGE_WORK_PRESETS_FILE` | `~/.feishu-claude-bridge/workspace-presets.json` |

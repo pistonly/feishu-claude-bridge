@@ -8,9 +8,9 @@
 
 - **飞书**：`FEISHU_APP_ID`、`FEISHU_APP_SECRET`；建议开通机器人、**`im:message`**、**`im:message.group_msg`**（群收消息）、**`im:message:send_as_bot`**、**`im:chat`** 等。
 - **工作区**：**`BRIDGE_WORK_ALLOWLIST`**（推荐；兼容 **`CURSOR_WORK_ALLOWLIST`**）— 逗号分隔绝对路径，至少一项；**ACP 子进程 `cwd` 取列表首项**，各 session 的 cwd 仍可指向列表下具体目录。
-- **ACP 启动命令**：默认 **`npx -y @agentclientprotocol/claude-agent-acp`**；可用 **`CLAUDE_AGENT_ACP_COMMAND`** 整行覆盖（支持引号分段），**`CLAUDE_AGENT_ACP_EXTRA_ARGS`** 追加参数。
+- **ACP 启动命令**：若已构建 **`packages/claude-agent-acp/dist/index.js`**，默认用**当前 Node** 运行该文件（含飞书 MCP `feishu_send_file` 等改动）；否则默认 **`npx -y @agentclientprotocol/claude-agent-acp`**。可用 **`CLAUDE_AGENT_ACP_COMMAND`** 整行覆盖，**`CLAUDE_AGENT_ACP_EXTRA_ARGS`** 追加参数。
 - **本机**：需能执行上述命令并完成 **Claude / Anthropic 登录**（与 claude-agent-acp 官方要求一致）。
-- **构建**：`npm install && npm run build && npm start`（无内嵌 `cursor-agent-acp` 子工程、无 `build:adapter`）。
+- **构建**：在仓库根执行 **`npm install && npm run build:all && npm start`**（或先 `npm install` / `npm run build` 于 **`packages/claude-agent-acp`**，再在本目录 `npm run build`）。
 
 ## 架构
 
@@ -19,7 +19,7 @@ Feishu ──> FeishuBot ──> Bridge ──> ConversationService
                       │
            ClientSideConnection (@agentclientprotocol/sdk)
                       │
-           stdio NDJSON ──> claude-agent-acp ──> Claude Agent SDK
+           stdio NDJSON ──> packages/claude-agent-acp ──> Claude Agent SDK
 ```
 
 - **ACP**：`src/acp/runtime.ts`（`ClaudeAcpRuntime`）、`src/acp/feishu-bridge-client.ts`
@@ -29,12 +29,13 @@ Feishu ──> FeishuBot ──> Bridge ──> ConversationService
 
 ```bash
 npm install
+(cd packages/claude-agent-acp && npm install)   # 内嵌 ACP，首次需要
 cp .env.example .env
 # 编辑 .env：至少配置 FEISHU_* 与 BRIDGE_WORK_ALLOWLIST
 
 npm run dev
 # 或
-npm run build && npm start
+npm run build:all && npm start
 ```
 
 本地调试避免多实例：`./scripts/bridge-dev.sh` 或 `npm run dev:restart`。
@@ -72,7 +73,7 @@ bash service.sh logs
 | `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 必填 | — |
 | `FEISHU_DOMAIN` | `feishu` / `lark` 等 | `feishu` |
 | `BRIDGE_WORK_ALLOWLIST` | **必填**（或兼容 `CURSOR_WORK_ALLOWLIST`） | — |
-| `CLAUDE_AGENT_ACP_COMMAND` | 启动 ACP 子进程的整条命令 | `npx -y @agentclientprotocol/claude-agent-acp` |
+| `CLAUDE_AGENT_ACP_COMMAND` | 启动 ACP 子进程的整条命令 | 存在 `packages/claude-agent-acp/dist/index.js` 时为 `node <该路径>`，否则 `npx -y @agentclientprotocol/claude-agent-acp` |
 | `CLAUDE_AGENT_ACP_EXTRA_ARGS` | 追加参数 | 空 |
 | `BRIDGE_SESSION_STORE` | 飞书 ↔ ACP 映射 JSON | `~/.feishu-claude-bridge/.feishu-bridge-sessions.json` |
 | `BRIDGE_SINGLE_INSTANCE_LOCK` | 单实例锁 | `~/.feishu-claude-bridge/bridge.lock` |

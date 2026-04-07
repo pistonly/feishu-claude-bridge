@@ -5,6 +5,8 @@
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
+    "build:acp": "npm run build --prefix packages/claude-agent-acp",
+    "build:all": "npm run build:acp && npm run build",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "start": "node dist/index.js",

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseShellLikeArgs } from "./config-parse.js";
 
 export interface Config {
@@ -129,22 +130,55 @@ function ensureAllowedWorkspaceRootsReady(roots: string[]): void {
 }
 
 /**
- * 默认：`npx -y @agentclientprotocol/claude-agent-acp`
- * 可用 `CLAUDE_AGENT_ACP_COMMAND` 覆盖整条命令（支持引号分段）。
+ * 本仓库内嵌的 `packages/claude-agent-acp` 构建入口（存在则优先于 npx 官方包）。
+ * 运行态：`src/config.ts` 或 `dist/config.js` 位于 `feishu-claude-bridge` 的 `src/` 或 `dist/` 下。
  */
-const DEFAULT_CLAUDE_AGENT_ACP_COMMAND = "npx -y @agentclientprotocol/claude-agent-acp";
+function resolveBundledClaudeAgentAcpEntry(): string | undefined {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const entry = path.resolve(
+    here,
+    "..",
+    "packages",
+    "claude-agent-acp",
+    "dist",
+    "index.js",
+  );
+  return fs.existsSync(entry) ? entry : undefined;
+}
+
+/**
+ * 未设置 `CLAUDE_AGENT_ACP_COMMAND` 时：
+ * - 若存在 `packages/claude-agent-acp/dist/index.js`，用当前 Node（`process.execPath`）运行；
+ * - 否则回退 `npx -y @agentclientprotocol/claude-agent-acp`。
+ */
+function defaultClaudeAgentAcpSpawn(): { command: string; args: string[] } {
+  const bundled = resolveBundledClaudeAgentAcpEntry();
+  if (bundled) {
+    return { command: process.execPath, args: [bundled] };
+  }
+  return {
+    command: "npx",
+    args: ["-y", "@agentclientprotocol/claude-agent-acp"],
+  };
+}
 
 function resolveClaudeAgentAcpSpawn(): { command: string; args: string[] } {
-  const raw =
-    process.env["CLAUDE_AGENT_ACP_COMMAND"]?.trim() || DEFAULT_CLAUDE_AGENT_ACP_COMMAND;
-  const tokens = parseShellLikeArgs(raw);
-  if (tokens.length === 0) {
-    throw new Error("CLAUDE_AGENT_ACP_COMMAND 解析为空");
-  }
+  const envRaw = process.env["CLAUDE_AGENT_ACP_COMMAND"]?.trim();
   const extra = parseExtraArgs(process.env["CLAUDE_AGENT_ACP_EXTRA_ARGS"]);
+  if (envRaw) {
+    const tokens = parseShellLikeArgs(envRaw);
+    if (tokens.length === 0) {
+      throw new Error("CLAUDE_AGENT_ACP_COMMAND 解析为空");
+    }
+    return {
+      command: tokens[0]!,
+      args: [...tokens.slice(1), ...extra],
+    };
+  }
+  const def = defaultClaudeAgentAcpSpawn();
   return {
-    command: tokens[0]!,
-    args: [...tokens.slice(1), ...extra],
+    command: def.command,
+    args: [...def.args, ...extra],
   };
 }
 

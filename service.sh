@@ -259,7 +259,11 @@ cmd_logs_linux() {
 
 cmd_install() {
     echo "📦 依赖与构建..."
-    (cd "$BOT_DIR" && "$NPM_BIN" install && "$NPM_BIN" run build)
+    if [[ -f "$BOT_DIR/packages/claude-agent-acp/package.json" ]]; then
+        echo "  → packages/claude-agent-acp: npm install"
+        (cd "$BOT_DIR/packages/claude-agent-acp" && "$NPM_BIN" install)
+    fi
+    (cd "$BOT_DIR" && "$NPM_BIN" install && "$NPM_BIN" run build:all)
     if [[ ! -f "$BOT_DIR/dist/index.js" ]]; then
         echo "❌ 构建失败：未生成 dist/index.js"
         exit 1

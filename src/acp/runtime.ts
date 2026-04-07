@@ -40,7 +40,11 @@ export class ClaudeAcpRuntime extends SdkAcpRuntimeBase {
       command: spawnCommand,
       args,
       cwd: workspaceRoot,
-      env: { ...process.env },
+      env: {
+        ...process.env,
+        /** 启用 MCP 工具 `feishu_send_file`（见 `packages/claude-agent-acp` 或同版本发行包） */
+        FEISHU_BRIDGE_EXT_TOOL: "1",
+      },
       label: "claude-agent-acp",
     };
   }

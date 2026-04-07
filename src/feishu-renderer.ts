@@ -1,5 +1,6 @@
 import type { ToolKind } from "@agentclientprotocol/sdk";
 import type { BridgeAcpEvent } from "./acp/types.js";
+import { stripFeishuSendFileDirectives } from "./feishu-send-file.js";
 import { emojiForToolKind } from "./tool-kind-emoji.js";
 
 /**
@@ -178,6 +179,20 @@ export class FeishuCardState {
       .filter((e): e is Extract<TimelineEntry, { k: "main" }> => e.k === "main")
       .map((e) => e.text)
       .join("");
+  }
+
+  /**
+   * 从正文时间线里去掉 `FEISHU_SEND_FILE:` 指令行，返回待发送的原始路径列表（相对或绝对，由上层结合 workspace 解析）。
+   */
+  extractAndStripFeishuSendFileDirectives(): string[] {
+    const paths: string[] = [];
+    for (const e of this.timeline) {
+      if (e.k !== "main") continue;
+      const { cleaned, rawPaths } = stripFeishuSendFileDirectives(e.text);
+      e.text = cleaned;
+      paths.push(...rawPaths);
+    }
+    return paths;
   }
 
   setMainText(text: string): void {

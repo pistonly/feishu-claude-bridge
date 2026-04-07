@@ -54,7 +54,21 @@ export class Bridge {
 
   constructor(config: Config) {
     this.config = config;
-    this.bridgeClient = new FeishuBridgeClient(config);
+    this.feishuBot = new FeishuBot({
+      appId: config.feishu.appId,
+      appSecret: config.feishu.appSecret,
+      domain: config.feishu.domain,
+      bridgeDebug: config.bridgeDebug,
+    });
+    this.bridgeClient = new FeishuBridgeClient(config, {
+      uploadSessionFileToFeishu: async (ctx, absPath) =>
+        this.feishuBot.uploadAndSendLocalFile(
+          absPath,
+          ctx.chatId,
+          ctx.messageId,
+          { replyInThread: ctx.replyInThread === true },
+        ),
+    });
     this.acpRuntime = createAcpRuntime(config, this.bridgeClient);
     this.sessionStore = new SessionStore(config.bridge.sessionStorePath);
     this.presetsStore = new WorkspacePresetsStore(
@@ -76,12 +90,6 @@ export class Bridge {
         },
       },
     );
-    this.feishuBot = new FeishuBot({
-      appId: config.feishu.appId,
-      appSecret: config.feishu.appSecret,
-      domain: config.feishu.domain,
-      bridgeDebug: config.bridgeDebug,
-    });
     this.conversation = new ConversationService(
       config,
       this.acpRuntime,
