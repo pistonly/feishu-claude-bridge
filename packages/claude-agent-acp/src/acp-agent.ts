@@ -97,6 +97,21 @@ function sanitizeTitle(text: string): string {
   return sanitized.slice(0, MAX_TITLE_LENGTH - 1) + "…";
 }
 
+/** Finite token sum for ACP usage_update — JSON-RPC turns NaN into null, which fails SDK zod (used must be a number). */
+function sumUsageTokens(usage: SDKResultMessage["usage"]): number {
+  const parts = [
+    usage.input_tokens,
+    usage.output_tokens,
+    usage.cache_read_input_tokens,
+    usage.cache_creation_input_tokens,
+  ];
+  let sum = 0;
+  for (const v of parts) {
+    sum += typeof v === "number" && Number.isFinite(v) ? v : 0;
+  }
+  return sum;
+}
+
 /**
  * Logger interface for customizing logging output
  */
@@ -698,18 +713,21 @@ export class ClaudeAcpAgent implements Agent {
             const contextWindowSize = matchingModelUsage?.contextWindow ?? 200000;
             lastContextWindowSize = contextWindowSize;
 
-            // Send usage_update notification
-            if (lastAssistantTotalUsage !== null) {
+            // Send usage_update notification (used/cost must be JSON numbers — NaN becomes null and fails client zod)
+            if (
+              lastAssistantTotalUsage !== null &&
+              Number.isFinite(lastAssistantTotalUsage)
+            ) {
+              const costUsd = message.total_cost_usd;
               await this.client.sessionUpdate({
                 sessionId: params.sessionId,
                 update: {
                   sessionUpdate: "usage_update",
                   used: lastAssistantTotalUsage,
                   size: contextWindowSize,
-                  cost: {
-                    amount: message.total_cost_usd,
-                    currency: "USD",
-                  },
+                  ...(typeof costUsd === "number" && Number.isFinite(costUsd)
+                    ? { cost: { amount: costUsd, currency: "USD" as const } }
+                    : {}),
                 },
               });
             }
@@ -829,11 +847,7 @@ export class ClaudeAcpAgent implements Agent {
             // all four fields is not double-counting.
             if ((message.message as any).usage && message.parent_tool_use_id === null) {
               const messageWithUsage = message.message as unknown as SDKResultMessage;
-              lastAssistantTotalUsage =
-                messageWithUsage.usage.input_tokens +
-                messageWithUsage.usage.output_tokens +
-                messageWithUsage.usage.cache_read_input_tokens +
-                messageWithUsage.usage.cache_creation_input_tokens;
+              lastAssistantTotalUsage = sumUsageTokens(messageWithUsage.usage);
             }
             // Track the current top-level model for context window size lookup
             // (exclude subagent messages to stay in sync with lastAssistantTotalUsage)
