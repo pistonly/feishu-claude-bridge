@@ -914,6 +914,67 @@ export class Bridge {
       return;
     }
 
+    const stopTrim = content.trim();
+    const stopLower = stopTrim.toLowerCase();
+    if (stopLower === "/stop" || stopLower === "/cancel") {
+      const snap = this.sessionManager.getSessionSnapshot(
+        msg.chatId,
+        msg.senderId,
+        msg.chatType,
+        this.threadScope(msg),
+      );
+      if (!snap) {
+        await this.feishuBot.sendText(
+          msg.chatId,
+          NO_SESSION_HINT,
+          msg.messageId,
+          this.threadReplyOpts(msg),
+        );
+        return;
+      }
+      const sessionKey = snap.sessionKey;
+      const busySlots = snap.group.slots.filter((s) =>
+        this.activePrompts.has(`${sessionKey}:${s.slotIndex}`),
+      );
+      if (busySlots.length === 0) {
+        await this.feishuBot.sendText(
+          msg.chatId,
+          "ℹ️ 当前没有正在生成的回复。",
+          msg.messageId,
+          this.threadReplyOpts(msg),
+        );
+        return;
+      }
+      await this.flushPendingSessionNotices(msg);
+      const errors: string[] = [];
+      for (const slot of busySlots) {
+        try {
+          await this.acpRuntime.cancelSession(slot.session.sessionId);
+        } catch (e) {
+          errors.push(
+            `#${slot.slotIndex}: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        }
+      }
+      const labels = busySlots
+        .map((s) => `#${s.slotIndex}${s.name ? ` (${s.name})` : ""}`)
+        .join("、");
+      let body =
+        busySlots.length === 1
+          ? `✅ 已向进行中的任务发送中断请求（${labels}），效果与 Claude Code 交互式下按 ESC 类似；session 仍保留，可继续对话。`
+          : `✅ 已向 ${busySlots.length} 个进行中的任务发送中断请求：${labels}；对应 session 仍保留。`;
+      if (errors.length > 0) {
+        body += `\n\n⚠️ 部分中断失败：\n${errors.join("\n")}`;
+      }
+      await this.feishuBot.sendText(
+        msg.chatId,
+        body,
+        msg.messageId,
+        this.threadReplyOpts(msg),
+      );
+      return;
+    }
+
     // Prompt key is scoped to the active slot so different slots can run in parallel,
     // but the same slot is still serialized.
     const sessionKey = this.feishuSessionKey(msg);
@@ -1021,7 +1082,7 @@ export class Bridge {
     });
     await this.feishuBot.sendText(
       msg.chatId,
-      `📋 当前所有 session（共 ${slots.length} 个；# 为槽位编号，关闭后不会复用，故可能与数量连续不一致）：\n\n${lines.join("\n\n")}\n\n• \`/new list\` / \`/new <序号>\` / \`/new <路径>\` — 新建 session\n• \`/switch <编号或名称>\` — 切换\n• \`/reply [编号或名称]\` — 重发上一轮缓存回复\n• \`/resume\` — 对当前 session 执行 ACP \`session/load\`（测试/恢复）\n• \`/mode <模式ID>\` — 切换当前 session 模式\n• \`/rename <新名字>\` — 重命名当前 session\n• \`/rename <编号或名称> <新名字>\` — 重命名指定 session\n• \`/close <编号或名称>\` — 关闭\n• \`/close all\` — 关闭本组全部\n• \`/topic …\` — 仅发飞书、不发给 Agent（便于话题内写标题）`,
+      `📋 当前所有 session（共 ${slots.length} 个；# 为槽位编号，关闭后不会复用，故可能与数量连续不一致）：\n\n${lines.join("\n\n")}\n\n• \`/new list\` / \`/new <序号>\` / \`/new <路径>\` — 新建 session\n• \`/switch <编号或名称>\` — 切换\n• \`/reply [编号或名称]\` — 重发上一轮缓存回复\n• \`/stop\` / \`/cancel\` — 中断正在生成的回复（不关 session）\n• \`/resume\` — 对当前 session 执行 ACP \`session/load\`（测试/恢复）\n• \`/mode <模式ID>\` — 切换当前 session 模式\n• \`/rename <新名字>\` — 重命名当前 session\n• \`/rename <编号或名称> <新名字>\` — 重命名指定 session\n• \`/close <编号或名称>\` — 关闭\n• \`/close all\` — 关闭本组全部\n• \`/topic …\` — 仅发飞书、不发给 Agent（便于话题内写标题）`,
       msg.messageId,
       this.threadReplyOpts(msg),
     );
