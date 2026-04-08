@@ -3,7 +3,12 @@ import { createAcpRuntime, formatAcpBackendLabel } from "./acp/runtime.js";
 import type { BridgeAcpRuntime } from "./acp/runtime-contract.js";
 import { FeishuBridgeClient } from "./acp/feishu-bridge-client.js";
 import { formatJsonRpcLikeError } from "./format-json-rpc-error.js";
-import { FeishuBot, type FeishuMessage } from "./feishu-bot.js";
+import {
+  FeishuBot,
+  FEISHU_INCOMING_DIR_NAME,
+  type FeishuIncomingResource,
+  type FeishuMessage,
+} from "./feishu-bot.js";
 import { parseNewConversationCommand } from "./parse-new-conversation.js";
 import { SessionManager, type SessionSlot } from "./session-manager.js";
 import { SessionStore } from "./session-store.js";
@@ -25,6 +30,52 @@ import {
 /** 无活跃 session 时，普通对话与部分命令的统一提示 */
 const NO_SESSION_HINT =
   "当前没有可用的 session。请先发送 `/new list` 查看工作区列表，再用 `/new <序号>` 或 `/new <目录绝对路径>` 创建 session。";
+
+function formatIncomingAttachmentPrompt(
+  relativePath: string,
+  res: FeishuIncomingResource,
+): string {
+  const kindLabel =
+    res.messageKind === "image"
+      ? "图片"
+      : res.messageKind === "audio"
+        ? "音频"
+        : res.messageKind === "video"
+          ? "视频"
+          : "文件";
+  const lines: string[] = [
+    `用户通过飞书发送了${kindLabel}，已保存到工作区子目录 \`${FEISHU_INCOMING_DIR_NAME}/\`。`,
+    "",
+    `相对路径（相对工作区根目录）：\`${relativePath}\``,
+  ];
+  if (res.displayName) {
+    lines.push(`原始文件名：\`${res.displayName}\``);
+  }
+  lines.push(
+    `（飞书消息类型：${res.messageKind}；资源接口 type=\`${res.apiType}\`）`,
+  );
+  return lines.join("\n");
+}
+
+function formatPostEmbeddedImagesPrompt(
+  textBody: string,
+  relativePaths: string[],
+): string {
+  const n = relativePaths.length;
+  const lines: string[] = [
+    `用户发送了飞书富文本（post）消息，其中包含 ${n} 张内嵌图片，已保存到工作区子目录 \`${FEISHU_INCOMING_DIR_NAME}/\`。`,
+    "",
+  ];
+  for (let i = 0; i < relativePaths.length; i++) {
+    lines.push(`${i + 1}. 相对路径（相对工作区根目录）：\`${relativePaths[i]}\``);
+  }
+  lines.push("", `（飞书消息类型：post；资源接口 type=\`image\`）`);
+  const trimmed = textBody.trim();
+  if (trimmed) {
+    lines.push("", "富文本中的文字内容如下：", "", trimmed);
+  }
+  return lines.join("\n");
+}
 
 function formatDurationMs(ms: number): string {
   if (!Number.isFinite(ms)) {
@@ -259,7 +310,14 @@ export class Bridge {
   }
 
   private async handleFeishuMessage(msg: FeishuMessage): Promise<void> {
-    if (msg.contentType !== "text" && msg.contentType !== "post") {
+    const hasIncomingResource = msg.incomingResource != null;
+    const hasPostEmbeddedImages =
+      (msg.postEmbeddedImageKeys?.length ?? 0) > 0;
+    if (
+      msg.contentType !== "text" &&
+      msg.contentType !== "post" &&
+      !hasIncomingResource
+    ) {
       return;
     }
 
@@ -292,7 +350,9 @@ export class Bridge {
       content = this.feishuBot.stripBotMention(content, msg.mentions).trim();
     }
 
-    if (!content) return;
+    if (!content.trim() && !hasIncomingResource && !hasPostEmbeddedImages) {
+      return;
+    }
 
     const newConv = parseNewConversationCommand(content);
     const bridgeManagedCommand = newConv;
@@ -1020,9 +1080,66 @@ export class Bridge {
       }
       await this.flushPendingSessionNotices(msg);
 
+      let promptContent = content;
+      if (msg.incomingResource) {
+        try {
+          const { relativePath } =
+            await this.feishuBot.downloadIncomingResourceToWorkspace(
+              msg.messageId,
+              msg.incomingResource,
+              session.workspaceRoot,
+            );
+          promptContent = formatIncomingAttachmentPrompt(
+            relativePath,
+            msg.incomingResource,
+          );
+        } catch (err) {
+          await this.feishuBot.sendText(
+            msg.chatId,
+            `❌ 无法下载飞书附件：${
+              err instanceof Error ? err.message : String(err)
+            }`,
+            msg.messageId,
+            this.threadReplyOpts(msg),
+          );
+          return;
+        }
+      } else if (hasPostEmbeddedImages && msg.postEmbeddedImageKeys) {
+        try {
+          const relativePaths: string[] = [];
+          for (const imageKey of msg.postEmbeddedImageKeys) {
+            const { relativePath } =
+              await this.feishuBot.downloadIncomingResourceToWorkspace(
+                msg.messageId,
+                {
+                  apiType: "image",
+                  fileKey: imageKey,
+                  messageKind: "image",
+                },
+                session.workspaceRoot,
+              );
+            relativePaths.push(relativePath);
+          }
+          promptContent = formatPostEmbeddedImagesPrompt(
+            content,
+            relativePaths,
+          );
+        } catch (err) {
+          await this.feishuBot.sendText(
+            msg.chatId,
+            `❌ 无法下载飞书富文本内嵌图片：${
+              err instanceof Error ? err.message : String(err)
+            }`,
+            msg.messageId,
+            this.threadReplyOpts(msg),
+          );
+          return;
+        }
+      }
+
       const msgForPrompt: FeishuMessage = {
         ...msg,
-        content,
+        content: promptContent,
       };
 
       const lastReply = await this.conversation.handleUserPrompt(msgForPrompt, session);
@@ -1032,7 +1149,7 @@ export class Bridge {
           msg.senderId,
           msg.chatType,
           session.sessionId,
-          content,
+          promptContent,
           lastReply,
           this.threadScope(msg),
         );

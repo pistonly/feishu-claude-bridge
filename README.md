@@ -11,6 +11,7 @@
 - **ACP 启动命令**：若已构建 **`packages/claude-agent-acp/dist/index.js`**，默认用**当前 Node** 运行该文件（含飞书 MCP `feishu_send_file` 等改动）；否则默认 **`npx -y @agentclientprotocol/claude-agent-acp`**。可用 **`CLAUDE_AGENT_ACP_COMMAND`** 整行覆盖，**`CLAUDE_AGENT_ACP_EXTRA_ARGS`** 追加参数。
 - **本机**：需能执行上述命令并完成 **Claude / Anthropic 登录**（与 claude-agent-acp 官方要求一致）。
 - **构建**：在仓库根执行 **`npm install && npm run build:all && npm start`**（或先 `npm install` / `npm run build` 于 **`packages/claude-agent-acp`**，再在本目录 `npm run build`）。
+- **附件**：用户可在飞书中发送**图片 / 文件 / 音频 / 视频**（需已有 session）；桥接会调用飞书 **`message-resource/get`** 下载到当前 session 工作区下的 **`.feishu-incoming/`**，并把相对路径写入发给 Agent 的提示。详见下文「飞书附件」。
 
 ## 架构
 
@@ -91,6 +92,30 @@ bash service.sh logs
 - 须先用 **`/new list`**，再 **`/new <序号或绝对路径>`** 创建 session（路径须落在允许根下）；之后普通消息才会进 Claude。
 - **`/sessions`**、**`/switch`**、**`/close`**、**`/rename`**、**`/status`**、**`/mode`**、**`/model`**、**`/resume`** 等行为与 feishu-cursor-bridge 同类；**`/status`** 展示的是 **ACP sessionId**（与 SDK 会话一致），不再区分 Cursor 三后端。
 - 完整命令语法：**`docs/feishu-commands.md`**（文中若仍写 `CURSOR_WORK_ALLOWLIST`，与 **`BRIDGE_WORK_ALLOWLIST`** 等价，后者优先）。
+
+## 飞书附件
+
+### 用户 → Agent（接收）
+
+在**已有活跃 session** 的前提下，用户发送以下类型的消息时，桥接会处理并交给 Claude：
+
+| 飞书消息类型 | 说明 |
+|--------------|------|
+| 图片 | 使用资源类型 `image` 下载 |
+| 文件 | 使用资源类型 `file` 下载；若消息体含 `file_name` 会尽量保留为本地文件名 |
+| 音频 / 视频 | 使用资源类型 `file` 下载 |
+| 富文本 post（内嵌图） | 解析正文中的 `image_key`，按张使用资源类型 `image` 下载到 `.feishu-incoming/`，提示中附带抽出的文字与每张图的相对路径 |
+
+- 文件保存在当前 session **工作区根目录**下的 **`.feishu-incoming/`**（若不存在会自动创建）。
+- **群聊**规则与文字相同：需 **@ 机器人**，或会话为「仅 1 用户 + 1 机器人」时免 @。
+- **限制**（来自飞书接口）：单资源不超过 **100MB**；**表情包**、**合并转发子消息**、**消息卡片内资源**等不支持或可能失败；保密 / 防泄密等场景可能无法下载。失败时机器人会回复一条错误说明。
+
+### Agent → 飞书（发送）
+
+- 助手在回复中可输出一行 **`FEISHU_SEND_FILE: <工作区内相对或绝对路径>`**（见 `src/feishu-send-file.ts`），回合结束后由桥接上传并发飞书文件消息。
+- 内置 MCP 工具 **`feishu_send_file`**（需使用本仓库构建的 `claude-agent-acp`）可将工作区文件发到飞书。
+
+二者依赖应用已开通 **`im:message`** 等与收发消息相关的权限；下载用户资源使用的是 **`获取消息中的资源文件`**（`message-resource/get`）接口。
 
 ## 测试
 
